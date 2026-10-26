@@ -1,0 +1,11 @@
+{
+  "name": "deepseek-collapse-think",
+  "private": true,
+  "scripts": {
+    "test": "node --test",
+    "local:loader": "node scripts/create-local-loader.cjs"
+  },
+  "devDependencies": {
+    "jsdom": "^26.1.0"
+  }
+}
