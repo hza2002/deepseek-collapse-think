@@ -4,7 +4,7 @@
 // @name:zh-CN   DeepSeek Think 自动收起
 // @name:zh-TW   DeepSeek Think 自動收起
 // @namespace    https://github.com/hza2002/deepseek-collapse-think
-// @version      2.6.0
+// @version      2.7.0
 // @description  自动收起 DeepSeek 对话中的 Think 思考过程部分，支持切换对话自动收起，节省屏幕空间。⚠️ 注意：本脚本依赖 DeepSeek 网站的 CSS 类名，官网更新后可能失效，届时请更新脚本或手动修改选择器。
 // @description:en  Automatically collapse the Think/Reasoning section in DeepSeek chat to save screen space. ⚠️ Note: This script relies on DeepSeek's CSS class names, which may change after website updates. Please update the script or manually modify selectors if it stops working.
 // @description:zh-CN  自动收起 DeepSeek 对话中的 Think 思考过程部分，支持切换对话自动收起，节省屏幕空间。⚠️ 注意：本脚本依赖 DeepSeek 网站的 CSS 类名，官网更新后可能失效，届时请更新脚本或手动修改选择器。
@@ -28,92 +28,187 @@
     // Keep site-specific knowledge here. Never infer expansion from a missing class.
     const SELECTORS = {
         block: '._74c0879',
-        toggle: '._5ab5d64',
-        content: '.ds-think-content'
+        header: '._245c867',
+        title: '._5ab5d64',
+        content: '.ds-think-content',
+        item: '[data-virtual-list-item-key]',
+        list: '.ds-virtual-list',
+        answer: '.ds-assistant-message-main-content'
     };
-    const CANDIDATES = `${SELECTORS.block}, ${SELECTORS.content}, [aria-controls]`;
-    const DELAY = 100;
+    const aria = '[aria-controls][aria-expanded]';
+    const candidates = [SELECTORS.block, SELECTORS.title, SELECTORS.content, '[aria-controls]'].join(', ');
+    const pending = new Set();
+    const handled = new WeakMap();
+    const seen = new WeakMap();
+    // Only explicit manual expansions outlive a mounted panel. Reload clears them.
+    const manualOpen = new Set();
     let enabled = typeof GM_getValue === 'function' ? GM_getValue('enabled', true) : true;
-    let timer = null;
+    let scheduled = false;
     let menuId;
-    let automaticClick = false;
-    // Lifetime is the DOM block's lifetime. Manual choices survive subsequent scans.
-    const handled = new WeakSet();
-    const owners = new WeakMap();
+    let automaticTarget = null;
 
     function visible(element) {
         if (!element?.isConnected || element.closest('[hidden], [aria-hidden="true"]')) return false;
         const style = getComputedStyle(element);
-        return style.display !== 'none' && style.visibility !== 'hidden' && element.getClientRects().length > 0;
+        return style.visibility !== 'hidden' && style.visibility !== 'collapse' && element.getClientRects().length > 0;
     }
 
-    function remember(block, toggle, content) {
-        owners.set(toggle, block);
-        if (handled.has(block) || !visible(toggle) || !visible(content)) return;
-        if (toggle.matches('[disabled], [aria-disabled="true"]')) return;
-        const expanded = toggle.getAttribute('aria-expanded');
-        if (expanded !== null && expanded !== 'true') return;
-        // Mark before dispatch: synchronous DOM updates must never cause a second click.
-        handled.add(block);
-        automaticClick = true;
-        try {
-            toggle.click();
-        } finally {
-            automaticClick = false;
+    function messageKey(block) {
+        const path = location.pathname.replace(/\/$/, '');
+        if (!/^\/a\/[^/]+\/s\/[^/]+$/.test(path)) return null;
+        const key = block.closest(SELECTORS.item)?.getAttribute('data-virtual-list-item-key');
+        return key ? JSON.stringify([path, key]) : null;
+    }
+
+    // Resolve the clickable title and its content together. Use the same ownership
+    // rules for automatic and user clicks, including clicks before the first scan.
+    function nativePanel(block) {
+        const titles = [...block.querySelectorAll(SELECTORS.title)].filter(title =>
+            title.closest(SELECTORS.block) === block && !title.closest(SELECTORS.content));
+        if (titles.length !== 1) return null;
+        const title = titles[0];
+        const header = title.parentElement.matches(SELECTORS.header) ? title.parentElement : title;
+        const contents = [...block.children].filter(el => el.matches(SELECTORS.content));
+        for (const control of [title, header]) {
+            if (!control.hasAttribute('aria-controls')) continue;
+            const target = document.getElementById(control.getAttribute('aria-controls'));
+            if (!target && !contents.length) continue; // A collapsed panel can unmount its content.
+            if (!target?.matches(SELECTORS.content) || target.closest(SELECTORS.block) !== block) return null;
+            if (!contents.includes(target)) contents.push(target);
         }
-    }
-
-    function scan() {
-        timer = null;
-        if (!enabled) return;
-        // Current site adapter: one header can own multiple direct reasoning fragments.
-        for (const block of document.querySelectorAll(SELECTORS.block)) {
-            const toggles = [...block.querySelectorAll(SELECTORS.toggle)]
-                .filter(toggle => !toggle.closest(SELECTORS.content));
-            const contents = [...block.children].filter(child => child.matches(SELECTORS.content));
-            if (toggles.length === 1) {
-                remember(block, toggles[0], contents.find(visible));
+        if (contents.some(el => el.id)) {
+            const ids = new Set(contents.map(el => el.id).filter(Boolean));
+            for (const control of block.querySelectorAll('[aria-controls]')) {
+                if (control !== title && control !== header && ids.has(control.getAttribute('aria-controls'))) return null;
             }
         }
-        // Semantic adapter: supports renamed hashes only with an explicit ARIA link.
-        // Do not guess from translated text, SVG paths, or arbitrary nearby buttons.
-        for (const toggle of document.querySelectorAll('[aria-controls][aria-expanded]')) {
-            const id = toggle.getAttribute('aria-controls');
-            const content = document.getElementById(id);
-            if (!content?.matches(SELECTORS.content) || content.contains(toggle)) continue;
-            const block = content.parentElement;
-            if (!block || block === document.body || !block.contains(toggle)) continue;
-            const controls = [...block.querySelectorAll('[aria-controls]')]
-                .filter(control => control.getAttribute('aria-controls') === id);
-            if (controls.length === 1) remember(block, toggle, content);
+        const key = messageKey(block);
+        return { owner: block, title, header, contents, key, identity: key };
+    }
+
+    function semanticPanel(title) {
+        if (title.closest(SELECTORS.content)) return null;
+        // A known native title owns the whole group, including any ARIA-linked
+        // fragments. An ambiguous native group must not be clicked via a second path.
+        if (title.closest(SELECTORS.block)?.querySelector(SELECTORS.title)) return null;
+        const id = title.getAttribute('aria-controls');
+        const content = document.getElementById(id);
+        if (!content?.matches(SELECTORS.content) || content.contains(title)) return null;
+        const parent = content.parentElement;
+        if (parent === document.body || !parent?.contains(title)) return null;
+        const controls = [...parent.querySelectorAll('[aria-controls]')];
+        if (controls.filter(el => el.getAttribute('aria-controls') === id).length !== 1) return null;
+        return { owner: title, title, header: title, contents: [content], key: null, identity: id };
+    }
+
+    function keepReadingPosition(block, anchors) {
+        const list = block.closest(SELECTORS.list);
+        if (!list || anchors.has(list) || list.scrollTop <= 0) return;
+        if (list.scrollHeight - list.scrollTop - list.clientHeight <= 2) return; // Native bottom follow.
+        const viewport = list.getBoundingClientRect();
+        if (block.getBoundingClientRect().top >= viewport.top) return;
+        for (const answer of list.querySelectorAll(SELECTORS.answer)) {
+            const rect = answer.getBoundingClientRect();
+            if (rect.bottom <= viewport.top || rect.top >= viewport.bottom || !rect.height) continue;
+            const item = answer.closest(SELECTORS.item);
+            if (!item) continue;
+            const key = item.getAttribute('data-virtual-list-item-key');
+            const path = location.pathname;
+            const top = list.scrollTop;
+            const offset = rect.top - viewport.top;
+            anchors.add(list);
+            // Let React commit and the site's ResizeObserver finish positioning rows.
+            // A changed scroll position means the reader or site took ownership.
+            requestAnimationFrame(() => requestAnimationFrame(() => {
+                if (!enabled || !list.isConnected || location.pathname !== path || list.scrollTop !== top ||
+                    !item.contains(answer) || !list.contains(item) ||
+                    item.getAttribute('data-virtual-list-item-key') !== key) return;
+                const delta = answer.getBoundingClientRect().top - list.getBoundingClientRect().top - offset;
+                if (delta < -1) list.scrollTop += delta;
+            }));
+            return;
         }
+    }
+
+    function collapse(panel, anchors) {
+        if (!panel) return;
+        const { owner, key, identity, title, header, contents } = panel;
+        const previouslySeen = seen.get(owner) === identity;
+        seen.set(owner, identity);
+        if (handled.get(owner) === identity || manualOpen.has(key)) return;
+        const unavailable = ':disabled, [disabled], [aria-disabled="true"], [aria-expanded]:not([aria-expanded="true"])';
+        if (title.matches(unavailable) || header.matches(unavailable)) return;
+        if (typeof title.click !== 'function' || !visible(title) || !contents.some(visible)) return;
+        if (previouslySeen && owner.matches(SELECTORS.block)) keepReadingPosition(owner, anchors);
+        handled.set(owner, identity);
+        automaticTarget = title;
+        try {
+            title.click();
+        } finally {
+            automaticTarget = null;
+        }
+    }
+
+    function flush() {
+        scheduled = false;
+        const anchors = new Set();
+        for (const candidate of pending) {
+            if (!candidate.isConnected || candidate.closest(SELECTORS.content)) continue;
+            if (candidate.matches(SELECTORS.block)) collapse(nativePanel(candidate), anchors);
+            else if (candidate.matches(aria)) collapse(semanticPanel(candidate), anchors);
+        }
+        pending.clear();
+    }
+
+    function collect(el) {
+        if (el.matches(SELECTORS.block) || el.matches(aria)) pending.add(el);
+        if (el.matches(SELECTORS.content) && el.id && el.parentElement !== document.body) {
+            for (const control of el.parentElement.querySelectorAll(aria)) {
+                if (control.getAttribute('aria-controls') === el.id) pending.add(control);
+            }
+        }
+        const block = el.closest(SELECTORS.block);
+        if (block) pending.add(block);
+    }
+
+    function discover(root) {
+        if (!root.isConnected) return;
+        if (root.matches(candidates)) collect(root);
+        for (const el of root.querySelectorAll(candidates)) collect(el);
     }
 
     function schedule() {
-        // A bounded batch, not a trailing debounce: streaming cannot postpone it forever.
-        if (enabled && timer === null) timer = setTimeout(scan, DELAY);
+        if (!pending.size || scheduled) return;
+        // Collapse new rows before the virtual list measures their initial height.
+        scheduled = true;
+        queueMicrotask(flush);
     }
 
-    const observer = new MutationObserver(mutations => {
-        for (const mutation of mutations) {
-            const target = mutation.target;
-            if (mutation.type === 'attributes') {
-                // Ignore unrelated layout changes, but handle late visibility/state changes.
-                if (target.matches(CANDIDATES) || target.querySelector(CANDIDATES)) {
-                    schedule();
-                    return;
+    const observer = new MutationObserver(records => {
+        for (const { type, target, addedNodes, removedNodes } of records) {
+            if (!target.isConnected || target.parentElement?.closest(SELECTORS.content)) continue;
+            if (type === 'attributes') {
+                discover(target);
+            } else if (!target.matches(SELECTORS.content)) {
+                for (const el of addedNodes) {
+                    if (el.nodeType === 1) discover(el);
                 }
-            } else {
-                // Text streaming inside an existing region needs no new scan.
-                if (target.closest(SELECTORS.content)) continue;
-                if (target.closest(SELECTORS.block) || [...mutation.addedNodes].some(node =>
-                    node.nodeType === Node.ELEMENT_NODE &&
-                    (node.matches(CANDIDATES) || node.querySelector(CANDIDATES)))) {
-                    schedule();
-                    return;
+                // A removed control may leave one unambiguous owner. Recheck its
+                // target without rescanning the surviving rows of a virtual list.
+                for (const el of removedNodes) {
+                    if (el.nodeType !== 1) continue;
+                    const block = target.closest(SELECTORS.block);
+                    if (block) pending.add(block);
+                    const controls = el.matches('[aria-controls]') ? [el] : [];
+                    controls.push(...el.querySelectorAll('[aria-controls]'));
+                    for (const control of controls) {
+                        const content = target.ownerDocument.getElementById(control.getAttribute('aria-controls'));
+                        if (content?.matches(SELECTORS.content)) collect(content);
+                    }
                 }
             }
         }
+        schedule();
     });
 
     function start() {
@@ -121,9 +216,34 @@
             childList: true,
             subtree: true,
             attributes: true,
-            attributeFilter: ['class', 'hidden', 'style', 'aria-hidden', 'aria-expanded', 'aria-controls', 'disabled', 'aria-disabled']
+            attributeFilter: ['class', 'id', 'hidden', 'style', 'aria-hidden', 'aria-expanded', 'aria-controls',
+                'disabled', 'aria-disabled', 'data-virtual-list-item-key']
         });
+        discover(document.body);
+        // Existing rows may already be measured at document-idle or on re-enable.
+        for (const candidate of pending) {
+            if (candidate.matches(SELECTORS.block)) seen.set(candidate, messageKey(candidate));
+        }
         schedule();
+    }
+
+    function onClick(event) {
+        if (!(event.target instanceof Element) || event.target === automaticTarget ||
+            event.target.closest(SELECTORS.content)) return;
+        const block = event.target.closest(SELECTORS.block);
+        const panel = block && nativePanel(block);
+        if (!panel || !(panel.title.contains(event.target) || event.target === panel.header)) {
+            // A manual expansion can create its target after this capture listener.
+            // Protect only this control and ID, never an unrelated enclosing group.
+            const control = event.target.closest('[aria-controls]');
+            if (control) handled.set(control, control.getAttribute('aria-controls'));
+            return;
+        }
+        handled.set(panel.owner, panel.identity);
+        if (panel.key) {
+            if (panel.contents.some(visible)) manualOpen.delete(panel.key);
+            else manualOpen.add(panel.key);
+        }
     }
 
     function registerMenu() {
@@ -139,8 +259,7 @@
             if (enabled) start();
             else {
                 observer.disconnect();
-                clearTimeout(timer);
-                timer = null;
+                pending.clear();
             }
             if (canRefresh) registerMenu();
         });
@@ -148,21 +267,9 @@
 
     function init() {
         // Read-only diagnostic for checking local-file loading without extension access.
-        document.documentElement.setAttribute('data-deepseek-collapse-think-version', '2.6.0');
+        document.documentElement.setAttribute('data-deepseek-collapse-think-version', '2.7.0');
         // Listen even while disabled, so enabling does not override manual choices.
-        document.addEventListener('click', event => {
-            if (automaticClick || !(event.target instanceof Element)) return;
-            const toggle = event.target.closest(`${SELECTORS.toggle}, [aria-controls]`);
-            if (!toggle || toggle.closest(SELECTORS.content)) return;
-            const block = owners.get(toggle) || toggle.closest(SELECTORS.block);
-            if (block) handled.add(block);
-            else {
-                const content = document.getElementById(toggle.getAttribute('aria-controls'));
-                if (content?.matches(SELECTORS.content) && content.parentElement.contains(toggle)) {
-                    handled.add(content.parentElement);
-                }
-            }
-        }, true);
+        document.addEventListener('click', onClick, true);
         registerMenu();
         if (enabled) start();
     }

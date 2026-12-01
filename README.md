@@ -11,9 +11,9 @@ Automatically collapse the Think/Reasoning section in DeepSeek chat to save scre
 
 ## Features
 
-- ✅ Auto-collapse all Think blocks
+- ✅ Auto-collapse recognized Think panels
 - ✅ Auto-collapse when switching chats
-- ✅ Respects manual expansion (won't auto-collapse after clicking)
+- ✅ Respects manual expansion, including identifiable replies that remount
 - ✅ Toggle on/off via Tampermonkey menu
 
 ## Installation
@@ -38,18 +38,16 @@ To confirm the local code ran, execute this in DeepSeek's developer console:
 document.documentElement.getAttribute('data-deepseek-collapse-think-version')
 ```
 
-The current expected result is `2.6.0`. If it returns `null`, check the loader path, file permissions, enabled state, and console errors before treating page behavior as a test of the local version.
+Version 2.7.0 returns `2.7.0`. If it returns `null`, check the loader path, file permissions, enabled state, and console errors before treating page behavior as a test of the local version.
 
 ## Compatibility and limits
 
-- Collapse only when a matching reasoning region and header are present and the content is visible. A missing collapsed-state class is no longer treated as evidence of expansion.
-- Support the current site structure and sibling controls explicitly linked to `.ds-think-content` through `aria-controls` and `aria-expanded`. Do not guess controls from translated labels or icons.
-- Attempt at most one automatic click per DOM reasoning block. Manual actions protect that block from later scans. Recreated DOM blocks are treated as new; preferences are not persisted across reloads.
+- Use the site's own collapse control only when a single matching title and visible reasoning content are present. One title can control a group of reasoning fragments interleaved with search and page-reading steps. The script leaves the visibility of those steps to the site's control and does not operate the search results panel or answer citations.
+- Also support controls linked to `.ds-think-content` through `aria-controls` and `aria-expanded`. Skip unknown structures, conflicting states, hidden content, and ambiguous controls.
+- Attempt at most one automatic click per mounted panel and reply identity. A user click takes precedence on that panel. For native panels with a recognized chat route and virtual-list render key, a deliberate expansion also survives DOM remounts of the same reply in the current page. Otherwise the choice applies only to the mounted panel. Reloading clears these choices.
 - Enable and disable immediately without reloading. Manual actions while disabled are also respected.
-- Skip unknown structures, conflicting states, hidden content, and ambiguous controls. Major site changes may still require an update; permanent compatibility cannot be guaranteed.
-- If the site ignores the first click, the script does not repeatedly retry. Collapse that block manually.
 
-Last live-site check: 2026-10-26, Chrome + Tampermonkey local loader, with runtime marker `2.6.0`. Verified collapse after reload, manual expansion preserved when sending a new question, automatic collapse of new replies, conversation switching, and multi-fragment reasoning. All 13 automated regression tests passed. Immediate menu toggling has simulated coverage; the real extension menu and other browsers have not been tested.
+**2.7.0 verification (2026-12-01).** Isolated Chrome tests ran the site's native collapse component, virtual list and CSS with synthetic messages. They covered mixed reasoning and search, scrolling through long chats and remounting a manually opened reply. Firefox also passed the synthetic page and native collapse component tests offline. A local-source upgrade from 2.6.0 to 2.7.0 in Chrome with Tampermonkey 5.5.1 preserved the disabled preference and the menu toggled the running script immediately. The last signed-in live-site check used 2.6.0 on 2026-10-26. The public share page returned HTTP 429 during this run. [DeepSeek frontend build](https://fe-static.deepseek.com/chat/static/main.b2127178f0.js)
 
 ## If the script stops working
 
@@ -68,3 +66,5 @@ node --check deepseek-collapse-think.user.js
 ```
 
 Tests cover collapse state, manual actions, dynamic loading, SPA content replacement, streaming text, semantic selectors, unknown structures, and immediate toggling. Visibility is simulated in jsdom; these tests do not replace real-browser layout and userscript-sandbox checks.
+
+For a live check, open a long conversation that used web search. Expand a reply in the middle, scroll several screens away and return. Check that the reply stays open and its citations work. Send another message and check that its reasoning collapses independently. Stop on an answer and load older messages above it to check the reading position. At the bottom, check that the site can still follow a streaming reply.
